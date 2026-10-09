@@ -1869,6 +1869,11 @@ void cs_8409_apple_remove(struct hda_codec *codec)
 // note this must come after any function definitions used
 
 static const struct hda_codec_ops cs_8409_apple_ops = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	// driver->ops is replaced with this table on first probe, so it must
+	// keep probe or a later rebind (eg to recover after S3 resume) fails
+	.probe = cs8409_probe,
+#endif
 	.build_controls = cs_8409_apple_build_controls,
 	.build_pcms = cs_8409_apple_build_pcms,
 	.init = cs_8409_apple_init,
@@ -2705,6 +2710,47 @@ static struct cs8409_apple_spec *cs8409_apple_alloc_spec(struct hda_codec *codec
 }
 
 
+// Apple firmware programs the codec subsystem id and pin configs at boot.
+// S3 power-cycles the codec and the firmware does not redo this on resume, so a
+// re-probe after resume (driver rebind) sees the chip defaults (subsystem id ==
+// vendor id, unconnected pins) and falls back to the generic parser with no outputs.
+// Remember what the firmware set on the first probe and restore it on later ones.
+static unsigned int cs8409_apple_fw_ssid;
+static struct {
+	hda_nid_t nid;
+	unsigned int cfg;
+} cs8409_apple_fw_pins[64];
+static int cs8409_apple_fw_npins;
+
+static void cs8409_apple_fw_state(struct hda_codec *codec)
+{
+	const struct hda_pincfg *pin;
+	int i;
+
+	if (codec->core.subsystem_id != codec->core.vendor_id) {
+		cs8409_apple_fw_ssid = codec->core.subsystem_id;
+		cs8409_apple_fw_npins = 0;
+		snd_array_for_each(&codec->init_pins, i, pin) {
+			if (cs8409_apple_fw_npins >= ARRAY_SIZE(cs8409_apple_fw_pins))
+				break;
+			cs8409_apple_fw_pins[cs8409_apple_fw_npins].nid = pin->nid;
+			cs8409_apple_fw_pins[cs8409_apple_fw_npins].cfg = pin->cfg;
+			cs8409_apple_fw_npins++;
+		}
+		return;
+	}
+
+	if (!cs8409_apple_fw_ssid)
+		return;
+
+	codec_info(codec, "firmware setup lost (resume?), restoring subsystem id 0x%08x and %d pin configs\n",
+		   cs8409_apple_fw_ssid, cs8409_apple_fw_npins);
+	codec->core.subsystem_id = cs8409_apple_fw_ssid;
+	for (i = 0; i < cs8409_apple_fw_npins; i++)
+		snd_hda_codec_set_pincfg(codec, cs8409_apple_fw_pins[i].nid,
+					 cs8409_apple_fw_pins[i].cfg);
+}
+
 static int cs8409_apple(struct hda_codec *codec)
 {
         struct hda_codec_driver *driver;
@@ -2752,6 +2798,8 @@ static int cs8409_apple(struct hda_codec *codec)
         //myprintk("cs8409 - 2\n");
         //snd_hda_apply_fixup(codec, HDA_FIXUP_ACT_PRE_PROBE);
 
+
+        cs8409_apple_fw_state(codec);
 
         // check if we have an implementation for the current machine
         // probably should update the fixup tables and use those
